@@ -1,0 +1,259 @@
+// ---------------------------------------------------------
+// server.js — Relay WMS Backend (FINAL, Version-A)
+// - Multi-product parent entries with ProductLines[]
+// - Flattened storage per product line
+// - Stores productCode + productName + brand + category
+// - Stock summary groups by productCode
+// ---------------------------------------------------------
+
+import dotenv from "dotenv";
+import express from "express";
+import cors from "cors";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+import app from "./app.js";
+
+dotenv.config();
+
+// -------------------- Middleware -------------------------
+app.use(cors());
+app.use(express.json({ limit: "50mb" }));
+app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+
+// -------------------- Paths ------------------------------
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const dataDir = path.join(__dirname, "data");
+if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+
+const podDir = path.join(dataDir, "pod");
+if (!fs.existsSync(podDir)) fs.mkdirSync(podDir, { recursive: true });
+
+const entriesFile = path.join(dataDir, "entries.json");
+if (!fs.existsSync(entriesFile)) fs.writeFileSync(entriesFile, "[]");
+
+// -------------------- Helpers ----------------------------
+function parseDateLoose(str, endOfDay = false) {
+  if (!str) return null;
+  const d = new Date(str);
+  if (!isNaN(d.getTime())) {
+    if (endOfDay) d.setHours(23, 59, 59, 999);
+    return d;
+  }
+  const parts = str.split("-");
+  if (parts.length === 3) {
+    const [dd, mm, yyyy] = parts.map(Number);
+    const dt = new Date(yyyy, mm - 1, dd);
+    if (!isNaN(dt.getTime())) {
+      if (endOfDay) dt.setHours(23, 59, 59, 999);
+      return dt;
+    }
+  }
+  return null;
+}
+
+// -------------------- API: SAVE ENTRY --------------------
+// Accepts parent + ProductLines[]; flattens to per-line rows in entries.json
+app.post("/api/save-entry", (req, res) => {
+  try {
+    const parent = req.body;
+    if (!parent || !parent.Warehouse) {
+      return res.status(400).json({ error: "Invalid payload: missing Warehouse" });
+    }
+
+    parent.SavedAtISO = new Date().toISOString();
+    const parentTimestamp = parent.Timestamp || parent.SavedAtISO || new Date().toLocaleString();
+
+    let all = [];
+    try {
+      all = JSON.parse(fs.readFileSync(entriesFile, "utf8"));
+      if (!Array.isArray(all)) all = [];
+    } catch (e) {
+      all = [];
+    }
+
+    // If parent has ProductLines -> flatten per-line
+    if (Array.isArray(parent.ProductLines) && parent.ProductLines.length > 0) {
+      parent.ProductLines.forEach((ln) => {
+        const flattened = {
+          // parent metadata
+          ParentSavedAtISO: parent.SavedAtISO,
+          SavedAtISO: parent.SavedAtISO,
+          Timestamp: parentTimestamp,
+          Warehouse: parent.Warehouse || "",
+          PO_Number: parent.PO_Number || "",
+          GRN_Number: parent.GRN_Number || "",
+          ReceivedBy: parent.ReceivedBy || "",
+          InvoiceNumber: parent.InvoiceNumber || "",
+          InvoiceDate: parent.InvoiceDate || "",
+          StockSourceType: parent.StockSourceType || "",
+
+          POD_FileName: parent.POD_FileName || "",
+          POD_ServerURL: parent.POD_ServerURL || "",
+          POD_DataURL: parent.POD_DataURL || "",
+
+          // product line fields (support lowercase + legacy keys)
+          productCode: (ln.productCode || ln.ProductCode || "").toString(),
+          productName: ln.productName || ln.ProductName || ln.productCode || ln.ProductCode || "",
+          brand: ln.brand || ln.Brand || "",
+          category: ln.category || ln.Category || "",
+          StockCategory: ln.StockCategory || ln.stockCategory || "",
+          Quantity: Number(ln.Quantity || ln.quantity || 0),
+          StockType: ln.StockType || ln.stockType || "IN",
+        };
+
+        all.unshift(flattened);
+      });
+    } else {
+      // Backwards compatibility (single-line parent)
+      const flattened = {
+        ParentSavedAtISO: parent.SavedAtISO,
+        SavedAtISO: parent.SavedAtISO,
+        Timestamp: parent.Timestamp || parent.SavedAtISO || new Date().toLocaleString(),
+        Warehouse: parent.Warehouse || "",
+        PO_Number: parent.PO_Number || "",
+        GRN_Number: parent.GRN_Number || "",
+        ReceivedBy: parent.ReceivedBy || "",
+        InvoiceNumber: parent.InvoiceNumber || "",
+        InvoiceDate: parent.InvoiceDate || "",
+        StockSourceType: parent.StockSourceType || "",
+
+        POD_FileName: parent.POD_FileName || "",
+        POD_ServerURL: parent.POD_ServerURL || "",
+        POD_DataURL: parent.POD_DataURL || "",
+
+        productCode: (parent.productCode || parent.ProductCode || "").toString(),
+        productName: parent.productName || parent.ProductName || parent.productCode || parent.ProductCode || "",
+        brand: parent.brand || parent.Brand || "",
+        category: parent.category || parent.Category || "",
+        StockCategory: parent.StockCategory || parent.stockCategory || "",
+        Quantity: Number(parent.Quantity || parent.quantity || 0),
+        StockType: parent.StockType || parent.stockType || "IN",
+      };
+
+      all.unshift(flattened);
+    }
+
+    fs.writeFileSync(entriesFile, JSON.stringify(all, null, 2));
+    console.log("✅ Saved entry for warehouse:", parent.Warehouse);
+    return res.json({ success: true });
+  } catch (err) {
+    console.error("❌ Error saving entry:", err);
+    return res.status(500).json({ error: "Failed to save entry" });
+  }
+});
+
+// -------------------- API: WAREHOUSES ---------------------
+app.get("/api/warehouses", (req, res) => {
+  try {
+    const entries = JSON.parse(fs.readFileSync(entriesFile, "utf8"));
+    const warehouses = Array.from(new Set(entries.map((e) => e.Warehouse).filter(Boolean))).sort();
+    return res.json(warehouses);
+  } catch (err) {
+    console.error("❌ Error reading warehouses:", err);
+    return res.json([]);
+  }
+});
+
+// -------------------- API: STOCK SUMMARY ------------------
+// Returns aggregated per productCode (Version-A)
+// Fields: productCode, productName, brand, category, TotalIn, TotalOut, InHand, Fresh, BoxDamage, MaterialDamage, WrongProduct, Reject
+app.get("/api/stock-summary", (req, res) => {
+  try {
+    let entries = JSON.parse(fs.readFileSync(entriesFile, "utf8"));
+    if (!Array.isArray(entries)) entries = [];
+
+    const { warehouse, start, end, search } = req.query;
+
+    // Filter by warehouse
+    if (warehouse && warehouse.trim() !== "") {
+      const q = warehouse.toLowerCase();
+      entries = entries.filter((e) => e.Warehouse && e.Warehouse.toLowerCase() === q);
+    }
+
+    // Date filters
+    const startDate = parseDateLoose(start, false);
+    const endDate = parseDateLoose(end, true);
+
+    if (startDate || endDate) {
+      entries = entries.filter((e) => {
+        const dt = new Date(e.SavedAtISO || e.Timestamp || "");
+        if (isNaN(dt.getTime())) return false;
+        if (startDate && dt < startDate) return false;
+        if (endDate && dt > endDate) return false;
+        return true;
+      });
+    }
+
+    // Search filter
+    if (search && search.trim() !== "") {
+      const q = search.toLowerCase();
+      entries = entries.filter(
+        (e) =>
+          (e.productCode && e.productCode.toLowerCase().includes(q)) ||
+          (e.brand && e.brand.toLowerCase().includes(q)) ||
+          (e.category && e.category.toLowerCase().includes(q)) ||
+          (e.productName && e.productName.toLowerCase().includes(q))
+      );
+    }
+
+    // Aggregate summary keyed by productCode (fall back to brand+category)
+    const summary = {};
+
+    entries.forEach((e) => {
+      const key = (e.productCode && e.productCode.toString()) || `${e.brand}::${e.category}`;
+
+      if (!summary[key]) {
+        summary[key] = {
+          productCode: e.productCode || "",
+          productName: e.productName || "",
+          brand: e.brand || "",
+          category: e.category || "",
+          TotalIn: 0,
+          TotalOut: 0,
+          InHand: 0,
+          Fresh: 0,
+          BoxDamage: 0,
+          MaterialDamage: 0,
+          WrongProduct: 0,
+          Reject: 0,
+        };
+      }
+
+      const row = summary[key];
+      const qty = Number(e.Quantity || 0);
+      const type = (e.StockType || "").toUpperCase();
+      const sc = (e.StockCategory || "").toUpperCase();
+
+      if (type === "IN") {
+        row.TotalIn += qty;
+        row.InHand += qty;
+        if (sc === "A") row.Fresh += qty;
+        else if (sc === "B") row.BoxDamage += qty;
+        else if (sc === "C") row.MaterialDamage += qty;
+        else if (sc === "D") row.WrongProduct += qty;
+        else if (sc === "E") row.Reject += qty;
+      } else {
+        row.TotalOut += qty;
+        row.InHand -= qty;
+      }
+    });
+
+    return res.json(Object.values(summary));
+  } catch (err) {
+    console.error("❌ Stock summary error:", err);
+    return res.status(500).json({ error: "Failed to load stock summary" });
+  }
+});
+
+// -------------------- Health -----------------------------
+app.get("/", (req, res) => {
+  res.json({ status: "OK", time: new Date() });
+});
+
+// -------------------- Start server -----------------------
+const PORT = process.env.PORT || 10000;
+app.listen(PORT, () => console.log(`🚀 Relay WMS Backend running on port ${PORT}`));
+
